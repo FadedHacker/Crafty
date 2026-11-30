@@ -16,16 +16,24 @@
   .battery { width:220px; height:110px; border:6px solid var(--text); border-radius:18px; position:relative; padding:8px; }
   .battery::after { content:""; position:absolute; right:-20px; top:30px; width:12px; height:38px; background:var(--text); border-radius:0 6px 6px 0; }
   .fill { height:100%; width:0%; border-radius:8px; background:var(--accent); transition:width .6s, background .6s; }
-  .pct { font-size:72px; font-weight:700; margin:24px 0 4px; font-variant-numeric:tabular-nums; }
+  .pct { font-size:72px; font-weight:700; margin:24px 0 0; font-variant-numeric:tabular-nums; }
+  .raw { color:var(--muted); font-size:14px; min-height:18px; margin-bottom:6px; }
   .status { color:var(--muted); font-size:15px; min-height:20px; margin-bottom:24px; text-align:center; }
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; width:100%; max-width:360px; margin-bottom:28px; }
   .card { background:var(--card); border-radius:14px; padding:14px 16px; }
   .card .label { color:var(--muted); font-size:13px; margin-bottom:6px; }
   .card .val { font-size:24px; font-weight:600; font-variant-numeric:tabular-nums; }
   .card .sub { color:var(--muted); font-size:13px; }
+  .full { grid-column: 1 / -1; }
+  .warnCard { outline:2px solid var(--warn); }
+  .warnCard div { font-size:15px; margin:2px 0; }
+  .row { display:flex; justify-content:space-between; gap:12px; font-size:15px; padding:5px 0; }
+  .row span:first-child { color:var(--muted); }
+  .row span:last-child { text-align:right; font-variant-numeric:tabular-nums; }
   button { background:var(--accent); color:#0b0d10; border:0; border-radius:14px; padding:16px 28px;
            font-size:17px; font-weight:600; width:100%; max-width:360px; }
   button.secondary { background:var(--card); color:var(--text); margin-top:10px; }
+  button.small { background:#262a33; color:var(--text); font-size:14px; padding:10px 12px; border-radius:10px; margin-top:10px; }
   .hidden { display:none; }
 </style>
 </head>
@@ -33,17 +41,28 @@
   <h1>Crafty+</h1>
   <div class="battery"><div class="fill" id="fill"></div></div>
   <div class="pct" id="pct">--%</div>
+  <div class="raw" id="raw"></div>
   <div class="status" id="status">Not connected</div>
 
   <div class="grid">
-    <div class="card" id="sessionsCard" style="grid-column: 1 / -1;"><div class="label">Sessions (~20% each)</div><div class="val" id="sessions">--</div><div class="sub" id="sessionsSub"></div></div>
-    <div class="card hidden" id="chargeCard" style="grid-column: 1 / -1;">
+    <div class="card full warnCard hidden" id="warnCard"></div>
+    <div class="card full" id="sessionsCard"><div class="label" id="sessionsLabel">Sessions</div><div class="val" id="sessions">--</div><div class="sub" id="sessionsSub"></div></div>
+    <div class="card full hidden" id="chargeCard">
       <div class="val" id="chargeTitle" style="color:var(--accent);font-size:20px;"></div>
       <div class="sub" id="chargeNext" style="font-size:15px;margin-top:6px;color:var(--text);"></div>
       <div class="sub" id="chargeFull" style="font-size:15px;margin-top:2px;"></div>
     </div>
     <div class="card"><div class="label">Current temp</div><div class="val" id="cur">--</div><div class="sub" id="curC"></div></div>
     <div class="card"><div class="label">Target temp</div><div class="val" id="tgt">--</div><div class="sub" id="tgtC"></div></div>
+    <div class="card full">
+      <div class="label">Battery health</div>
+      <div class="row"><span>Really empty at</span><span id="hFloor">--</span></div>
+      <div class="row"><span>One session uses</span><span id="hSession">--</span></div>
+      <div class="row"><span>Device use time</span><span id="hUse">--</span></div>
+      <div class="sub" id="hNote" style="margin-top:6px;"></div>
+      <button class="small" id="diedBtn">It just shut off while heating</button>
+      <button class="small" id="resetBtn">Forget learned battery data</button>
+    </div>
   </div>
 
   <button id="connect">Connect</button>
@@ -51,24 +70,85 @@
   <button id="disconnect" class="secondary hidden">Disconnect</button>
 
 <script>
-  // Storz & Bickel Crafty+ GATT layout (found with nRF Connect).
-  const uuid = n => `000000${n}-4c45-4b43-4942-265a524f5453`;
+  // Storz & Bickel Crafty+ GATT layout (found with nRF Connect and the official web app).
+  const uuid = n => `${n.padStart(8, '0')}-4c45-4b43-4942-265a524f5453`;
   const SERVICE = uuid('01');
+  const SERVICE3 = uuid('03');
   const CHARS = { current: uuid('11'), target: uuid('21'), battery: uuid('41') };
+  const CHARS3 = {
+    prj:   uuid('93'),   // status: bit 4 = heater on
+    akku1: uuid('63'),   // battery status 1
+    akku2: uuid('73'),   // battery status 2
+    useH:  uuid('23'),   // use hours
+    useM:  uuid('1e3'),  // use minutes
+  };
   // Values are 16-bit little-endian. Temps are tenths of °C; battery is plain %.
 
   const $ = id => document.getElementById(id);
   let device = null, pollTimer = null, chars = {};
+  let userDisconnect = false;
 
   const toF = c => Math.round(c * 9 / 5 + 32);
   const u16 = dv => dv.getUint16(0, true);
+  const avg = a => a.reduce((s, x) => s + x, 0) / a.length;
 
-  // ---- Sessions + charging estimate ----
-  const SESSION_PCT = 20;          // one session uses about 20%
+  // ---- Learned battery data: real "empty" level and real per-session use ----
+  const DEFAULT_SESSION_PCT = 20;
+  const LEARN_KEY = 'craftyLearned';
+  let learned = { deaths: [], sessions: [] };   // deaths: [{t, p}], sessions: [{t, start, end, min}]
+  try { learned = Object.assign(learned, JSON.parse(localStorage.getItem(LEARN_KEY)) || {}); } catch (e) {}
+  function saveLearned() { try { localStorage.setItem(LEARN_KEY, JSON.stringify(learned)); } catch (e) {} }
+
+  // The level where it really shuts off: highest of the last 3 shut-offs (batteries only get worse).
+  function floorPct() {
+    const d = learned.deaths.slice(-3);
+    return d.length ? Math.min(60, Math.max(...d.map(x => x.p))) : 0;
+  }
+  // Raw device % one session really uses: average of the last 5 measured sessions.
+  function sessionPct() {
+    const s = learned.sessions.slice(-5);
+    return s.length ? Math.max(5, Math.round(avg(s.map(x => x.start - x.end)))) : DEFAULT_SESSION_PCT;
+  }
+  // Device % rescaled so the learned shut-off level shows as 0%.
+  function usablePct(p) {
+    const f = floorPct();
+    return Math.max(0, Math.min(100, Math.round((p - f) / (100 - f) * 100)));
+  }
+
+  function recordDeath(p, how) {
+    learned.deaths.push({ t: Date.now(), p });
+    learned.deaths = learned.deaths.slice(-10);
+    saveLearned();
+    $('status').textContent = `${how} at ${p}%. That is now treated as empty.`;
+    refresh();
+  }
+
+  // ---- Heater tracking (measures each session) ----
+  let heating = false, heatStart = null, hasPrj = false, curC = null;
+  function setHeating(on) {
+    if (on === heating) return;
+    if (on) {
+      heatStart = { t: Date.now(), p: lastPct };
+    } else if (heatStart) {
+      const end = lastPct, start = heatStart.p;
+      const min = (Date.now() - heatStart.t) / 60000;
+      if (start != null && end != null && min >= 2 && start - end >= 2 && start - end <= 60) {
+        learned.sessions.push({ t: Date.now(), start, end, min: Math.round(min) });
+        learned.sessions = learned.sessions.slice(-20);
+        saveLearned();
+      }
+      heatStart = null;
+    }
+    heating = on;
+    refresh();
+  }
+
+  // ---- Charging estimate ----
   const HIST_KEY = 'craftyBatteryHistory';
   let hist = [];                    // [{t: ms, p: percent}] one entry per level change
   try { hist = JSON.parse(localStorage.getItem(HIST_KEY)) || []; } catch (e) { hist = []; }
-  let lastPct = null;
+  let lastPct = hist.length ? hist[hist.length - 1].p : null;
+  let connected = false;
 
   function fmtDur(ms) {
     const m = Math.max(1, Math.round(ms / 60000));
@@ -99,19 +179,24 @@
   }
 
   function updateSessions(p) {
-    const n = Math.floor(p / SESSION_PCT);
+    const f = floorPct(), sp = sessionPct();
+    const left = p - f;
+    const n = Math.floor(left / sp);
     const card = $('sessionsCard');
-    if (p < SESSION_PCT) {
-      $('sessions').textContent = '⚠️ Not enough for a session';
+    $('sessionsLabel').textContent = `Sessions (~${sp}% each${learned.sessions.length ? ', measured' : ''})`;
+    if (n < 1) {
+      $('sessions').textContent = heating ? '⚠️ May shut off any moment' : '⚠️ Not enough for a session';
       $('sessions').style.color = 'var(--low)';
       $('sessions').style.fontSize = '20px';
-      $('sessionsSub').textContent = `Below ${SESSION_PCT}%, so charge before your next session`;
+      $('sessionsSub').textContent = f
+        ? `Your Crafty has shut off at ${f}%, so charge before heating up`
+        : `Less than one session left, so charge before heating up`;
       card.style.outline = '2px solid var(--low)';
     } else {
       $('sessions').textContent = `${n} ${n === 1 ? 'session' : 'sessions'} left`;
-      $('sessions').style.color = '';
+      $('sessions').style.color = n === 1 ? 'var(--warn)' : '';
       $('sessions').style.fontSize = '';
-      $('sessionsSub').textContent = '';
+      $('sessionsSub').textContent = n === 1 ? 'Last one. Charge after this session.' : '';
       card.style.outline = '';
     }
   }
@@ -128,27 +213,68 @@
       $('chargeFull').textContent = 'Estimates appear after about 2% gain';
       return;
     }
+    const f = floorPct(), sp = sessionPct();
     const sinceLast = Date.now() - info.end.t;
     const eta = target => Math.max(0, (target - p) / info.rate - sinceLast);
-    const nextTarget = Math.min(100, (Math.floor(p / SESSION_PCT) + 1) * SESSION_PCT);
-    const nextN = Math.floor(nextTarget / SESSION_PCT);
-    $('chargeNext').textContent = p < 100 && nextTarget < 100
-      ? `${nextN} sessions (${nextTarget}%) in ~${fmtDur(eta(nextTarget))}`
+    const nextN = Math.max(0, Math.floor((p - f) / sp)) + 1;
+    const nextTarget = f + nextN * sp;
+    $('chargeNext').textContent = nextTarget < 100
+      ? `${nextN} ${nextN === 1 ? 'session' : 'sessions'} (${nextTarget}%) in ~${fmtDur(eta(nextTarget))}`
       : '';
     $('chargeFull').textContent = `Full (100%) in ~${fmtDur(eta(100))}`;
   }
 
+  // ---- Device warnings (same bits the official app's "Device analysis" checks) ----
+  let akku1 = null, akku2 = null;
+  function updateWarnings() {
+    const w = [];
+    if (akku1 != null) {
+      if (akku1 & 0x0600) w.push('❗ The Crafty reports a battery fault. Contact Storz & Bickel.');
+      if (akku1 & 0x4100) w.push('🌡️ Battery too hot. Let the device cool down.');
+      else if (akku1 & 0x0003) w.push('🔋 The Crafty says: please charge the device.');
+    }
+    if (akku2 != null && (akku2 & 0x8000)) w.push('🔌 Charger problem. Try a different charger or cable.');
+    $('warnCard').innerHTML = w.map(s => `<div>${s}</div>`).join('');
+    $('warnCard').classList.toggle('hidden', !w.length);
+  }
+
+  // ---- Battery health ----
+  let useH = null, useM = null;
+  function updateHealth() {
+    const f = floorPct(), nD = learned.deaths.length, nS = learned.sessions.length;
+    $('hFloor').textContent = nD ? `${f}% (${nD} shut-off${nD === 1 ? '' : 's'})` : 'Not learned yet';
+    $('hSession').textContent = nS ? `${sessionPct()}% (${nS} measured)` : `~${DEFAULT_SESSION_PCT}% (guess)`;
+    $('hUse').textContent = useH == null ? '--' : (useM ? `${useH} h ${useM} min` : `${useH} h`);
+    let note = '';
+    if (!nD) note = 'If it shuts off while heating, it is learned automatically. You can also tap the button below.';
+    else if (f >= 30) note = 'Shutting off at 30% or more usually means the battery is wearing out. Storz & Bickel can replace it.';
+    $('hNote').textContent = note;
+  }
+
+  function refresh() {
+    if (lastPct !== null) {
+      const u = usablePct(lastPct);
+      $('pct').textContent = u + '%';
+      $('fill').style.width = u + '%';
+      $('fill').style.background = u <= 15 ? 'var(--low)' : u <= 35 ? 'var(--warn)' : 'var(--accent)';
+      $('raw').textContent = !connected ? `Last reading (device said ${lastPct}%)`
+        : floorPct() ? `Device says ${lastPct}%` : '';
+      updateSessions(lastPct);
+      if (connected) updateCharging(lastPct);
+    }
+    $('diedBtn').disabled = lastPct === null;
+    updateHealth();
+  }
+
   function showBattery(p) {
-    $('pct').textContent = p + '%';
-    $('fill').style.width = Math.max(0, Math.min(100, p)) + '%';
-    $('fill').style.background = p <= 15 ? 'var(--low)' : p <= 35 ? 'var(--warn)' : 'var(--accent)';
     lastPct = p;
+    if (heating && heatStart && heatStart.p == null) heatStart.p = p;
     recordBattery(p);
-    updateSessions(p);
-    updateCharging(p);
+    refresh();
   }
   // Keep the countdown fresh between battery changes.
-  setInterval(() => { if (lastPct !== null) updateCharging(lastPct); }, 30000);
+  setInterval(() => { if (lastPct !== null && connected) updateCharging(lastPct); }, 30000);
+
   function showTemp(id, raw) {
     const c = raw / 10;
     $(id).textContent = toF(c) + '°F';
@@ -156,8 +282,19 @@
   }
   function handle(key, dv) {
     const v = u16(dv);
-    if (key === 'battery') showBattery(v);
-    else showTemp(key === 'current' ? 'cur' : 'tgt', v);
+    switch (key) {
+      case 'battery': showBattery(v); break;
+      case 'current':
+        showTemp('cur', v); curC = v / 10;
+        if (!hasPrj) setHeating(curC >= 50);   // fallback when the status register is missing
+        break;
+      case 'target': showTemp('tgt', v); break;
+      case 'prj': setHeating(!!(v & 0x10)); break;
+      case 'akku1': akku1 = v; updateWarnings(); break;
+      case 'akku2': akku2 = v; updateWarnings(); break;
+      case 'useH': useH = v; updateHealth(); break;
+      case 'useM': useM = v; updateHealth(); break;
+    }
   }
 
   async function readAll() {
@@ -165,6 +302,14 @@
       try { handle(key, await ch.readValue()); } catch (e) { /* skip one bad read */ }
     }
     $('status').textContent = 'Updated ' + new Date().toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+  }
+
+  async function getChars(server, serviceId, map) {
+    let service;
+    try { service = await server.getPrimaryService(serviceId); } catch (e) { return; }
+    for (const [key, id] of Object.entries(map)) {
+      try { chars[key] = await service.getCharacteristic(id); } catch (e) {}
+    }
   }
 
   async function connect(showAll) {
@@ -175,20 +320,19 @@
     try {
       $('status').textContent = 'Choose your Crafty…';
       const options = showAll === true
-        ? { acceptAllDevices: true, optionalServices: [SERVICE] }
+        ? { acceptAllDevices: true, optionalServices: [SERVICE, SERVICE3] }
         : {
             filters: [{ namePrefix: 'STORZ' }],
-            optionalServices: [SERVICE]
+            optionalServices: [SERVICE, SERVICE3]
           };
       device = await navigator.bluetooth.requestDevice(options);
       device.addEventListener('gattserverdisconnected', onDisconnected);
       $('status').textContent = 'Connecting…';
       const server = await device.gatt.connect();
-      const service = await server.getPrimaryService(SERVICE);
       chars = {};
-      for (const [key, id] of Object.entries(CHARS)) {
-        try { chars[key] = await service.getCharacteristic(id); } catch (e) {}
-      }
+      await getChars(server, SERVICE, CHARS);
+      await getChars(server, SERVICE3, CHARS3);
+      hasPrj = !!chars.prj;
       // Live updates where supported, plus a 30s poll as backup.
       for (const [key, ch] of Object.entries(chars)) {
         if (ch.properties.notify) {
@@ -198,6 +342,8 @@
           } catch (e) {}
         }
       }
+      userDisconnect = false;
+      connected = true;
       await readAll();
       pollTimer = setInterval(readAll, 30000);
       $('connect').classList.add('hidden');
@@ -210,7 +356,12 @@
 
   function onDisconnected() {
     clearInterval(pollTimer);
-    $('status').textContent = 'Disconnected';
+    connected = false;
+    const diedWhileHeating = heating && !userDisconnect && lastPct !== null && lastPct <= 50;
+    heating = false; heatStart = null;   // an interrupted session is not a measurement
+    if (diedWhileHeating) recordDeath(lastPct, 'Shut off while heating');
+    else $('status').textContent = 'Disconnected';
+    $('chargeCard').classList.add('hidden');
     $('connect').classList.remove('hidden');
     $('showall').classList.remove('hidden');
     $('connect').textContent = 'Reconnect';
@@ -219,7 +370,22 @@
 
   $('connect').addEventListener('click', () => connect(false));
   $('showall').addEventListener('click', () => connect(true));
-  $('disconnect').addEventListener('click', () => device && device.gatt.connected && device.gatt.disconnect());
+  $('disconnect').addEventListener('click', () => {
+    userDisconnect = true;
+    if (device && device.gatt.connected) device.gatt.disconnect();
+  });
+  $('diedBtn').addEventListener('click', () => {
+    if (lastPct === null) return;
+    if (confirm(`Record that your Crafty shut off at ${lastPct}% (the last level it reported)?`)) recordDeath(lastPct, 'Recorded shut-off');
+  });
+  $('resetBtn').addEventListener('click', () => {
+    if (!confirm('Forget the learned empty level and measured sessions?')) return;
+    learned = { deaths: [], sessions: [] };
+    saveLearned();
+    refresh();
+  });
+
+  refresh();
 </script>
 </body>
 </html>
